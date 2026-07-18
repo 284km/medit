@@ -1,0 +1,223 @@
+// medit — a tiny modeless text editor in pure Mere.
+//
+// This is an ERGONOMICS probe, not a capability probe: everything it needs
+// already exists — tty_raw / read_key / tty_restore (from the mrog dogfood),
+// read_lines / write_file for I/O, and substring for cursor arithmetic. No
+// new runtime capability is forced. The point is to feel what a stateful,
+// interactive program costs to write in a pure-functional ML: threading the
+// whole editor state through every keystroke, a line buffer with no
+// random-access list ops in the stdlib, and an undo stack.
+//
+// The buffer CORE (list helpers + edit ops + apply_key) is pure and is
+// exercised headlessly by `medit --selftest`. The tty SHELL (screen redraw,
+// escape-sequence decode, save) wraps it for real use:
+//
+//   mere -c medit.mere > me.c && clang -O2 me.c -o medit
+//   ./medit --selftest          # run the pure-core tests, no terminal
+//   ./medit notes.txt           # edit a file (Ctrl-S save, Ctrl-Q quit)
+
+// ---- list helpers -------------------------------------------------------
+// A line buffer wants random-access, growable, editable sequences. The
+// stdlib has neither list indexing/splicing nor vec insert/remove-at, so an
+// editor hand-rolls these. The upside: a persistent list makes undo a single
+// cons (snapshots share structure) — the functional representation pays off
+// exactly where you'd fear it wouldn't.
+let rec llen = fn (xs: str list) ->
+  match xs with Nil -> 0 | Cons (_, t) -> 1 + llen t;
+
+let rec nth = fn (xs: str list) -> fn (i: int) ->
+  match xs with
+  | Nil -> ""
+  | Cons (h, t) -> if i == 0 then h else nth t (i - 1);
+
+let rec set_nth = fn (xs: str list) -> fn (i: int) -> fn (v: str) ->
+  match xs with
+  | Nil -> Nil
+  | Cons (h, t) -> if i == 0 then Cons (v, t) else Cons (h, set_nth t (i - 1) v);
+
+// insert v so that it lands at index i.
+let rec ins_nth = fn (xs: str list) -> fn (i: int) -> fn (v: str) ->
+  if i == 0 then Cons (v, xs)
+  else match xs with
+    | Nil -> Cons (v, Nil)
+    | Cons (h, t) -> Cons (h, ins_nth t (i - 1) v);
+
+let rec del_nth = fn (xs: str list) -> fn (i: int) ->
+  match xs with
+  | Nil -> Nil
+  | Cons (h, t) -> if i == 0 then t else Cons (h, del_nth t (i - 1));
+
+// ---- editor state -------------------------------------------------------
+// hist is a stack of prior buffers for undo. Every state-changing op ends
+// with `({ ed | ... } : Ed)` — the record-update ascription is mandatory,
+// so the type name is repeated at every one of the dozen edit sites.
+type Ed = { lines: str list, row: int, col: int, hist: str list list };
+
+let cur = fn (ed: Ed) -> nth ed.lines ed.row;
+
+// keep row/col inside the buffer after a move or an undo.
+let clamp = fn (ed: Ed) ->
+  let n = llen ed.lines in
+  let r = if ed.row < 0 then 0 else if ed.row >= n then n - 1 else ed.row in
+  let ll = str_len (nth ed.lines r) in
+  let c = if ed.col < 0 then 0 else if ed.col > ll then ll else ed.col in
+  ({ ed | row = r, col = c } : Ed);
+
+let snapshot = fn (ed: Ed) ->
+  ({ ed | hist = Cons (ed.lines, ed.hist) } : Ed);
+
+let undo = fn (ed: Ed) ->
+  match ed.hist with
+  | Nil -> ed
+  | Cons (prev, rest) -> clamp ({ ed | lines = prev, hist = rest } : Ed);
+
+// ---- edit operations (each: Ed -> Ed, cursor arithmetic via substring) ---
+let insert_char = fn (ed: Ed) -> fn (ch: str) ->
+  let ed = snapshot ed in
+  let l = cur ed in
+  let l2 = substring l 0 ed.col ++ ch ++ substring l ed.col (str_len l) in
+  ({ ed | lines = set_nth ed.lines ed.row l2, col = ed.col + 1 } : Ed);
+
+let newline = fn (ed: Ed) ->
+  let ed = snapshot ed in
+  let l = cur ed in
+  let left = substring l 0 ed.col in
+  let right = substring l ed.col (str_len l) in
+  let ls = ins_nth (set_nth ed.lines ed.row left) (ed.row + 1) right in
+  ({ ed | lines = ls, row = ed.row + 1, col = 0 } : Ed);
+
+let backspace = fn (ed: Ed) ->
+  if ed.col > 0 then
+    let ed = snapshot ed in
+    let l = cur ed in
+    let l2 = substring l 0 (ed.col - 1) ++ substring l ed.col (str_len l) in
+    ({ ed | lines = set_nth ed.lines ed.row l2, col = ed.col - 1 } : Ed)
+  else if ed.row > 0 then
+    // join with the previous line
+    let ed = snapshot ed in
+    let prev = nth ed.lines (ed.row - 1) in
+    let merged = prev ++ cur ed in
+    let ls = del_nth (set_nth ed.lines (ed.row - 1) merged) ed.row in
+    ({ ed | lines = ls, row = ed.row - 1, col = str_len prev } : Ed)
+  else ed;
+
+let mv_left  = fn (ed: Ed) -> clamp ({ ed | col = ed.col - 1 } : Ed);
+let mv_right = fn (ed: Ed) -> clamp ({ ed | col = ed.col + 1 } : Ed);
+let mv_up    = fn (ed: Ed) -> clamp ({ ed | row = ed.row - 1 } : Ed);
+let mv_down  = fn (ed: Ed) -> clamp ({ ed | row = ed.row + 1 } : Ed);
+
+// ---- key dispatch (normalized key string -> new state) ------------------
+let apply_key = fn (ed: Ed) -> fn (k: str) ->
+  if str_eq k "LEFT" then mv_left ed
+  else if str_eq k "RIGHT" then mv_right ed
+  else if str_eq k "UP" then mv_up ed
+  else if str_eq k "DOWN" then mv_down ed
+  else if str_eq k "NL" then newline ed
+  else if str_eq k "BS" then backspace ed
+  else if str_eq k "UNDO" then undo ed
+  else if str_len k == 1 then insert_char ed k
+  else ed;
+
+let text = fn (ed: Ed) -> str_join "\n" ed.lines;
+
+let fresh = fn (ls: str list) ->
+  (Ed { lines = ls, row = 0, col = 0, hist = Nil } : Ed);
+
+// ---- headless self-test of the pure core --------------------------------
+let rec run_keys = fn (ed: Ed) -> fn (ks: str list) ->
+  match ks with Nil -> ed | Cons (k, t) -> run_keys (apply_key ed k) t;
+
+let chars = fn (s: str) ->
+  // explode a string into a list of one-char key strings.
+  let rec go = fn (i: int) ->
+    if i >= str_len s then Nil else Cons (char_at s i, go (i + 1)) in
+  go 0;
+
+let check = fn (name: str) -> fn (got: str) -> fn (want: str) ->
+  if str_eq got want then print ("ok   " ++ name)
+  else print ("FAIL " ++ name ++ "  got=[" ++ got ++ "] want=[" ++ want ++ "]");
+
+let selftest = fn () ->
+  let _ = print "medit --selftest (pure buffer core)" in
+  // type "hi" into an empty buffer
+  let e1 = run_keys (fresh (Cons ("", Nil))) (chars "hi") in
+  let _ = check "insert" (text e1) "hi" in
+  // "ab" then Enter in the middle -> "a" / "b"
+  let e2 = run_keys (fresh (Cons ("", Nil)))
+             (Cons ("a", Cons ("b", Cons ("LEFT", Cons ("NL", Nil))))) in
+  let _ = check "split line" (text e2) "a\nb" in
+  // backspace at col 0 joins with the previous line
+  let e3 = run_keys (fresh (Cons ("foo", Cons ("bar", Nil))))
+             (Cons ("DOWN", Cons ("BS", Nil))) in
+  let _ = check "join lines" (text e3) "foobar" in
+  // delete a char mid-line: "hello", cursor after 'e', backspace -> "hllo"
+  let e4 = run_keys (fresh (Cons ("hello", Nil)))
+             (Cons ("RIGHT", Cons ("RIGHT", Cons ("BS", Nil)))) in
+  let _ = check "delete char" (text e4) "hllo" in
+  // undo restores the buffer before the last edit
+  let e5 = run_keys (fresh (Cons ("x", Nil)))
+             (Cons ("y", Cons ("UNDO", Nil))) in
+  let _ = check "undo" (text e5) "x" in
+  ();
+
+// ---- tty shell ----------------------------------------------------------
+let esc = chr 27;
+let clear_home = esc ++ "[2J" ++ esc ++ "[H";
+let cursor_to = fn (r: int) -> fn (c: int) ->
+  esc ++ "[" ++ str_of_int (r + 1) ++ ";" ++ str_of_int (c + 1) ++ "H";
+
+let rec draw = fn (ls: str list) ->
+  match ls with Nil -> () | Cons (h, t) -> let _ = print h in draw t;
+
+let render = fn (ed: Ed) ->
+  let _ = print_no_nl clear_home in
+  let _ = draw ed.lines in
+  let _ = print ("~ medit ~ " ++ str_of_int (ed.row + 1) ++ ":"
+                 ++ str_of_int (ed.col + 1) ++ "  Ctrl-S save  Ctrl-Q quit  Ctrl-U undo") in
+  print_no_nl (cursor_to ed.row ed.col);
+
+// read one logical key, decoding arrow escape sequences (ESC [ A/B/C/D).
+let next_key = fn () ->
+  let k = read_key () in
+  if str_len k == 0 then "QUIT"
+  else if str_eq k esc then
+    let k2 = read_key () in
+    if str_eq k2 "[" then
+      let k3 = read_key () in
+      if str_eq k3 "A" then "UP"
+      else if str_eq k3 "B" then "DOWN"
+      else if str_eq k3 "C" then "RIGHT"
+      else if str_eq k3 "D" then "LEFT"
+      else ""
+    else ""
+  else
+    let o = ord k in
+    if o == 127 then "BS" else if o == 8 then "BS"
+    else if o == 13 then "NL" else if o == 10 then "NL"
+    else if o == 17 then "QUIT"    // Ctrl-Q
+    else if o == 19 then "SAVE"    // Ctrl-S
+    else if o == 21 then "UNDO"    // Ctrl-U
+    else if o < 32 then ""          // ignore other control bytes
+    else k;
+
+let rec loop = fn (ed: Ed) -> fn (name: str) ->
+  let _ = render ed in
+  let k = next_key () in
+  if str_eq k "QUIT" then ()
+  else if str_eq k "SAVE" then
+    let _ = write_file name (text ed) in loop ed name
+  else loop (apply_key ed k) name;
+
+let run = fn () ->
+  match args () with
+  | Nil -> selftest ()
+  | Cons (a, _) ->
+    if str_eq a "--selftest" then selftest ()
+    else
+      let raw = if file_exists a then str_split (read_file a) "\n" else Nil in
+      let ls = match raw with Nil -> Cons ("", Nil) | _ -> raw in
+      let _ = tty_raw () in
+      let _ = loop (fresh ls) a in
+      let _ = tty_restore () in
+      print_no_nl clear_home;
+run ()
