@@ -58,15 +58,27 @@ machine: on `ESC`, read two more keys and map `A/B/C/D` to
 up/down/right/left. This is how raw terminals work, so it is fair — but
 it means the editor, not the runtime, owns escape-sequence decoding.
 
-## 5. `read_lines` is interpreter-only
+## 5. `read_lines` was interpreter-only — and is the wrong tool anyway
 
 The first draft loaded the file with `read_lines : str -> str list`. It
-type-checks and runs under the interpreter, but the C backend does not
-implement it — the compiled program failed to link on `read_lines`. The
-fix was to load with `read_file` (whole file to a string, which the C
-backend does have) and `str_split` on newlines. A backend capability gap
-that the type checker doesn't see is worth a note: the surface language
-promised something the native target couldn't deliver.
+type-checked and ran under the interpreter, but the C backend had no arm
+for it — the compiled program failed to link on an undefined
+`mu_read_lines`. A backend capability gap the type checker cannot see:
+the surface language promised something the native target could not
+deliver. That gap is now fixed upstream (Mere v0.1.64 adds the C-backend
+helper), so it is a "found it, fixed it" rather than a standing wart.
+
+But the more interesting half is that an editor should *not* use
+`read_lines` even now that it works. `read_lines` follows `input_line`
+and discards the trailing-newline distinction: both `"a\nb\n"` and
+`"a\nb"` come back as `["a"; "b"]`. On save, `str_join "\n"` of that is
+`"a\nb"` — the file's final newline is gone. medit instead loads with
+`read_file` + `str_split "\n"`, which keeps the trailing `""` element for
+a file ending in a newline; joining it back reproduces the newline
+exactly. So the convenient line-reader is the wrong primitive for a tool
+that must round-trip bytes faithfully, and the "lower-level" pair is the
+correct one. A good reminder that a stdlib convenience can quietly lose
+information the caller needs.
 
 ## Not pain
 
